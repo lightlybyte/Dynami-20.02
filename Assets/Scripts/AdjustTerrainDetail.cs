@@ -1,112 +1,266 @@
+
 using UnityEngine;
 using System.Collections.Generic;
 
-public class AdjustTerrainDetail : MonoBehaviour
+[DisallowMultipleComponent]
+public sealed class AdjustTerrainDetail : MonoBehaviour
 {
-    #region Configuration
-    // Minimum values for detailObjectDistance and heightmapPixelError
-    public float minDetailObjectDistance = 30;
-    public float minHeightmapPixelError = 3;
-
-    // List of tuples to store the default values for detailObjectDistance and heightmapPixelError for each terrain
-    private readonly List<(float, float)> defaultValues = new List<(float, float)>();
-    #endregion
-
-    #region Object References
-    // List to store references to all the terrains in the scene
-    [System.NonSerialized]
-    List<Terrain> terrains;
-
-    // Reference to the player's transform
-    [System.NonSerialized]
-    Transform playerTransform;
-    #endregion
-
-    #region MonoBehaviours
-    private void Start()
+    [System.Serializable]
+    public struct LODLevel
     {
-        // Find all terrains in the scene
-        terrains = new List<Terrain>(FindObjectsOfType<Terrain>());
+        [Min(0f)]
+        public float distance;
 
-        // Find the player's transform
-        playerTransform = GameObject.FindGameObjectWithTag("Player").transform;
+        [Min(0f)]
+        public float detailDistance;
 
-        // Store the default values for detailObjectDistance and heightmapPixelError for each terrain
-        foreach (Terrain terrain in terrains)
+        [Min(0.1f)]
+        public float heightmapPixelError;
+    }
+
+    [Header("References")]
+    [SerializeField] private Transform player;
+
+    [Header("LOD Configuration")]
+    [SerializeField] private LODLevel[] lodLevels =
+    {
+        new LODLevel
         {
-            defaultValues.Add((terrain.detailObjectDistance, terrain.heightmapPixelError));
+            distance = 0f,
+            detailDistance = 100f,
+            heightmapPixelError = 3f
+        },
+        new LODLevel
+        {
+            distance = 500f,
+            detailDistance = 60f,
+            heightmapPixelError = 8f
+        },
+        new LODLevel
+        {
+            distance = 1000f,
+            detailDistance = 25f,
+            heightmapPixelError = 15f
+        },
+        new LODLevel
+        {
+            distance = 2000f,
+            detailDistance = 0f,
+            heightmapPixelError = 30f
+        }
+    };
+
+    [Header("Performance")]
+    [SerializeField, Min(0.01f)]
+    private float updateInterval = 0.2f;
+
+    [SerializeField, Min(1)]
+    private int terrainsPerFrame = 8;
+
+    [SerializeField, Min(0f)]
+    private float hysteresis = 30f;
+
+    [SerializeField, Min(0f)]
+    private float movementThreshold = 5f;
+
+    private sealed class TerrainData
+    {
+        public Terrain terrain;
+        public float originalDetailDistance;
+        public float originalPixelError;
+        public int currentLOD = -1;
+    }
+
+    private readonly List<TerrainData> terrainData = new();
+
+    private Vector3 lastPlayerPosition;
+    private float timer;
+    private int processingIndex;
+
+    private void Awake()
+    {
+        if (player == null)
+        {
+            GameObject playerObject =
+                GameObject.FindGameObjectWithTag("Player");
+
+            if (playerObject != null)
+                player = playerObject.transform;
+        }
+
+        RefreshTerrains();
+
+        if (player != null)
+            lastPlayerPosition = player.position;
+    }
+
+    private void Update()
+    {
+        if (player == null || terrainData.Count == 0)
+            return;
+
+        timer += Time.deltaTime;
+
+        if (timer < updateInterval)
+            return;
+
+        timer = 0f;
+
+        Vector3 currentPosition = player.position;
+
+        if ((currentPosition - lastPlayerPosition).sqrMagnitude <
+            movementThreshold * movementThreshold)
+            return;
+
+        lastPlayerPosition = currentPosition;
+
+        ProcessTerrains();
+    }
+
+    public void RefreshTerrains()
+    {
+        RestoreTerrains();
+
+        terrainData.Clear();
+
+        Terrain[] found = FindObjectsByType<Terrain>(
+            FindObjectsSortMode.None
+        );
+
+        foreach (Terrain terrain in found)
+        {
+            if (terrain == null || terrain.terrainData == null)
+                continue;
+
+            terrainData.Add(new TerrainData
+            {
+                terrain = terrain,
+                originalDetailDistance =
+                    terrain.detailObjectDistance,
+                originalPixelError =
+                    terrain.heightmapPixelError
+            });
+        }
+
+        processingIndex = 0;
+    }
+
+    private void ProcessTerrains()
+    {
+        if (lodLevels == null || lodLevels.Length == 0)
+            return;
+
+        int processed = 0;
+
+        while (processed < terrainsPerFrame &&
+               processed < terrainData.Count)
+        {
+            if (processingIndex >= terrainData.Count)
+                processingIndex = 0;
+
+            TerrainData data = terrainData[processingIndex];
+
+            if (data.terrain != null)
+                UpdateTerrain(data);
+
+            processingIndex++;
+            processed++;
         }
     }
 
-    // Calculate the distance between the player and the nearest edge of the terrain they are on
-    private void Update()
+    private void UpdateTerrain(TerrainData data)
     {
-        // Find the terrain that the player is on
-        Terrain terrain = FindTerrain(playerTransform.position);
+        Vector3 position = player.position;
 
-        // Calculate the distance from the player to the nearest edge of the terrain
-        float distanceToEdge = CalculateDistanceToEdge(playerTransform.position, terrain);
+        Vector3 origin = data.terrain.transform.position;
+        Vector3 size = data.terrain.terrainData.size;
 
-        // Update the terrain detail settings based on the player's position
-        terrain.detailObjectDistance = Mathf.Max(distanceToEdge * 0.5f, minDetailObjectDistance);
-        terrain.heightmapPixelError = Mathf.Max(distanceToEdge * 0.1f, minHeightmapPixelError);
+        // Closest point on the terrain's horizontal bounds.
+        float closestX = Mathf.Clamp(
+            position.x, origin.x, origin.x + size.x
+        );
+
+        float closestZ = Mathf.Clamp(
+            position.z, origin.z, origin.z + size.z
+        );
+
+        float distance = Vector2.Distance(
+            new Vector2(position.x, position.z),
+            new Vector2(closestX, closestZ)
+        );
+
+        int targetLOD = GetLOD(distance, data.currentLOD);
+
+        if (targetLOD == data.currentLOD)
+            return;
+
+        data.currentLOD = targetLOD;
+
+        LODLevel level = lodLevels[targetLOD];
+
+        data.terrain.detailObjectDistance =
+            level.detailDistance;
+
+        data.terrain.heightmapPixelError =
+            level.heightmapPixelError;
+    }
+
+    private int GetLOD(float distance, int currentLOD)
+    {
+        int target = 0;
+
+        for (int i = 1; i < lodLevels.Length; i++)
+        {
+            if (distance >= lodLevels[i].distance)
+                target = i;
+            else
+                break;
+        }
+
+        // Hysteresis prevents LOD flickering.
+        if (currentLOD >= 0 && currentLOD < lodLevels.Length)
+        {
+            if (target > currentLOD)
+            {
+                float boundary = lodLevels[target].distance;
+
+                if (distance < boundary + hysteresis)
+                    return currentLOD;
+            }
+            else if (target < currentLOD)
+            {
+                float boundary = lodLevels[currentLOD].distance;
+
+                if (distance > boundary - hysteresis)
+                    return currentLOD;
+            }
+        }
+
+        return target;
+    }
+
+    private void RestoreTerrains()
+    {
+        foreach (TerrainData data in terrainData)
+        {
+            if (data.terrain == null)
+                continue;
+
+            data.terrain.detailObjectDistance =
+                data.originalDetailDistance;
+
+            data.terrain.heightmapPixelError =
+                data.originalPixelError;
+        }
+    }
+
+    private void OnDisable()
+    {
+        RestoreTerrains();
     }
 
     private void OnDestroy()
     {
-        // Loop through all the terrains in the scene
-        for (int i = 0; i < terrains.Count; i++)
-        {
-            // Reset the detailObjectDistance and heightmapPixelError values for the terrain to their default values
-            terrains[i].detailObjectDistance = defaultValues[i].Item1;
-            terrains[i].heightmapPixelError = defaultValues[i].Item2;
-        }
+        RestoreTerrains();
     }
-    #endregion
-
-    #region Custom Functions
-    // This function finds the terrain that the specified position is on
-    private Terrain FindTerrain(Vector3 position)
-    {
-        // Loop through all the terrains in the scene
-        foreach (Terrain terrain in terrains)
-        {
-            Vector3 center = terrain.transform.position + new Vector3(terrain.terrainData.size.x / 2, 0, terrain.terrainData.size.z / 2);
-
-            // Check if the position is within the bounds of the terrain
-            if (position.x < center.x + terrain.terrainData.size.x / 2 &&
-                position.x > center.x - terrain.terrainData.size.x / 2 &&
-                position.y < center.y + terrain.terrainData.size.y / 2 &&
-                position.y > center.y - terrain.terrainData.size.y / 2 &&
-                position.z < center.z + terrain.terrainData.size.z / 2 &&
-                position.z > center.z - terrain.terrainData.size.z / 2)
-            {
-                // Position is within the bounds of the terrain, so return a reference to the terrain
-                return terrain;
-            }
-        }
-
-        // No terrain was found at the specified position, so return null
-        return null;
-    }
-
-    // This function calculates the distance between the specified position and the nearest edge of the specified terrain
-    private float CalculateDistanceToEdge(Vector3 position, Terrain terrain)
-    {
-        // Calculate the distance to the nearest edge along the x axis
-        float distanceToEdgeX = Mathf.Min(
-            position.x - (terrain.transform.position.x - terrain.terrainData.size.x / 2),
-            (terrain.transform.position.x + terrain.terrainData.size.x / 2) - position.x
-        );
-
-        // Calculate the distance to the nearest edge along the z axis
-        float distanceToEdgeZ = Mathf.Min(
-            position.z - (terrain.transform.position.z - terrain.terrainData.size.z / 2),
-            (terrain.transform.position.z + terrain.terrainData.size.z / 2) - position.z
-        );
-
-        // Return the minimum distance to the nearest edge along either axis
-        return Mathf.Min(distanceToEdgeX, distanceToEdgeZ);
-    }
-    #endregion
 }
