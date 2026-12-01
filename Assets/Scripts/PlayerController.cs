@@ -2,9 +2,12 @@
 using UnityEngine;
 using UnityEngine.InputSystem;
 
+[DisallowMultipleComponent]
 [RequireComponent(typeof(CharacterController))]
-public class PlayerController : MonoBehaviour
+public sealed class PlayerController : MonoBehaviour
 {
+    #region Input
+
     [Header("Movement Actions")]
     [SerializeField] private InputActionReference moveForward;
     [SerializeField] private InputActionReference moveBackward;
@@ -15,53 +18,79 @@ public class PlayerController : MonoBehaviour
     [Header("Camera Actions")]
     [SerializeField] private InputActionReference lookAction;
 
+    private InputAction forwardInput;
+    private InputAction backwardInput;
+    private InputAction leftInput;
+    private InputAction rightInput;
+    private InputAction jumpInput;
+    private InputAction lookInput;
+
+    #endregion
+
+    #region Movement
+
     [Header("Movement")]
-    [SerializeField] private float moveSpeed = 5f;
-    [SerializeField] private float jumpHeight = 1.5f;
+    [SerializeField, Min(0f)] private float moveSpeed = 5f;
+    [SerializeField, Min(0f)] private float jumpHeight = 1.5f;
     [SerializeField] private float gravity = -20f;
-    [SerializeField] private float rotationSpeed = 12f;
-
-    [Header("Third Person Camera")]
-    [SerializeField] private Camera playerCamera;
-    [SerializeField] private float cameraHeight = 1.5f;
-    [SerializeField] private float cameraDistance = 4f;
-    [SerializeField] private float cameraSensitivity = 0.12f;
-    [SerializeField] private float minPitch = -35f;
-    [SerializeField] private float maxPitch = 70f;
-
-    [Header("Camera Responsiveness")]
-    [SerializeField] private float followSmoothness = 12f;
-    [SerializeField] private float rotationSmoothness = 15f;
-    [SerializeField] private float cameraCollisionRadius = 0.2f;
-    [SerializeField] private LayerMask cameraCollisionMask = ~0;
-
-    [Header("Dynamic Camera")]
-    [SerializeField] private float movementFOV = 5f;
-    [SerializeField] private float fovSmoothness = 5f;
-    [SerializeField] private float movementBobAmount = 0.035f;
-    [SerializeField] private float movementBobSpeed = 9f;
-    [SerializeField] private float movementTilt = 3f;
-    [SerializeField] private float dynamicDistance = 0.5f;
+    [SerializeField, Min(0f)] private float rotationSpeed = 12f;
 
     private CharacterController controller;
 
     private float verticalVelocity;
     private float yaw;
     private float pitch = 15f;
-    private float bobTimer;
-    private float currentTilt;
+
+    private Vector3 horizontalVelocity;
+
+    #endregion
+
+    #region Camera
+
+    [Header("Third Person Camera")]
+    [SerializeField] private Camera playerCamera;
+
+    [SerializeField] private float cameraHeight = 1.5f;
+    [SerializeField, Min(0.1f)] private float cameraDistance = 4f;
+    [SerializeField] private float cameraSensitivity = 0.12f;
+    [SerializeField] private float minPitch = -35f;
+    [SerializeField] private float maxPitch = 70f;
+
+    [Header("Camera Responsiveness")]
+    [SerializeField, Min(0.01f)] private float followSmoothness = 12f;
+    [SerializeField, Min(0.01f)] private float rotationSmoothness = 15f;
+    [SerializeField, Min(0f)] private float cameraCollisionRadius = 0.2f;
+    [SerializeField] private LayerMask cameraCollisionMask = ~0;
+
+    [Header("Dynamic Camera")]
+    [SerializeField] private float movementFOV = 5f;
+    [SerializeField, Min(0.01f)] private float fovSmoothness = 5f;
+    [SerializeField] private float movementBobAmount = 0.035f;
+    [SerializeField] private float movementBobSpeed = 9f;
+    [SerializeField] private float movementTilt = 3f;
+    [SerializeField] private float dynamicDistance = 0.5f;
 
     private Vector3 cameraVelocity;
     private Vector3 currentCameraPosition;
 
+    private float bobTimer;
+    private float currentTilt;
     private float baseFOV;
     private float currentFOV;
 
-    private Vector3 horizontalVelocity;
+    private bool cameraInitialized;
+
+    private const float MovementThreshold = 0.01f;
+
+    #endregion
+
+    #region Unity Lifecycle
 
     private void Awake()
     {
         controller = GetComponent<CharacterController>();
+
+        CacheInputs();
 
         if (playerCamera == null)
             playerCamera = Camera.main;
@@ -70,108 +99,154 @@ public class PlayerController : MonoBehaviour
         {
             baseFOV = playerCamera.fieldOfView;
             currentFOV = baseFOV;
-        }
 
-        yaw = transform.eulerAngles.y;
+            yaw = playerCamera.transform.eulerAngles.y;
+        }
+        else
+        {
+            yaw = transform.eulerAngles.y;
+        }
     }
 
     private void OnEnable()
     {
-        EnableActions();
+        SetInputEnabled(true);
     }
 
     private void OnDisable()
     {
-        DisableActions();
-    }
-
-    private void EnableActions()
-    {
-        moveForward.action.Enable();
-        moveBackward.action.Enable();
-        moveLeft.action.Enable();
-        moveRight.action.Enable();
-        jumpAction.action.Enable();
-        lookAction.action.Enable();
-    }
-
-    private void DisableActions()
-    {
-        moveForward.action.Disable();
-        moveBackward.action.Disable();
-        moveLeft.action.Disable();
-        moveRight.action.Disable();
-        jumpAction.action.Disable();
-        lookAction.action.Disable();
+        SetInputEnabled(false);
+        Cursor.lockState = CursorLockMode.None;
+        Cursor.visible = true;
     }
 
     private void Start()
     {
         if (playerCamera == null)
         {
-            Debug.LogError("PlayerController: No camera assigned!");
+            Debug.LogError(
+                "PlayerController: No camera assigned!", this
+            );
+
             enabled = false;
             return;
         }
 
         Cursor.lockState = CursorLockMode.Locked;
         Cursor.visible = false;
-
-        Vector3 angles = playerCamera.transform.eulerAngles;
-
-        yaw = angles.y;
     }
 
     private void Update()
     {
+        float dt = Time.deltaTime;
+
         HandleLook();
-        HandleMovement();
+        HandleMovement(dt);
     }
 
     private void LateUpdate()
     {
-        HandleCamera();
+        if (playerCamera == null)
+            return;
+
+        HandleCamera(Time.deltaTime);
     }
+
+    #endregion
+
+    #region Input Management
+
+    private void CacheInputs()
+    {
+        forwardInput = moveForward != null ? moveForward.action : null;
+        backwardInput = moveBackward != null ? moveBackward.action : null;
+        leftInput = moveLeft != null ? moveLeft.action : null;
+        rightInput = moveRight != null ? moveRight.action : null;
+        jumpInput = jumpAction != null ? jumpAction.action : null;
+        lookInput = lookAction != null ? lookAction.action : null;
+    }
+
+    private void SetInputEnabled(bool state)
+    {
+        SetAction(forwardInput, state);
+        SetAction(backwardInput, state);
+        SetAction(leftInput, state);
+        SetAction(rightInput, state);
+        SetAction(jumpInput, state);
+        SetAction(lookInput, state);
+    }
+
+    private static void SetAction(InputAction action, bool state)
+    {
+        if (action == null)
+            return;
+
+        if (state)
+        {
+            if (!action.enabled)
+                action.Enable();
+        }
+        else
+        {
+            if (action.enabled)
+                action.Disable();
+        }
+    }
+
+    #endregion
+
+    #region Movement
 
     private void HandleLook()
     {
-        Vector2 look = lookAction.action.ReadValue<Vector2>();
+        if (lookInput == null)
+            return;
+
+        Vector2 look = lookInput.ReadValue<Vector2>();
 
         yaw += look.x * cameraSensitivity;
-        pitch -= look.y * cameraSensitivity;
-
-        pitch = Mathf.Clamp(pitch, minPitch, maxPitch);
+        pitch = Mathf.Clamp(
+            pitch - look.y * cameraSensitivity,
+            minPitch,
+            maxPitch
+        );
     }
 
-    private void HandleMovement()
+    private void HandleMovement(float dt)
     {
         float x =
-            (moveRight.action.IsPressed() ? 1f : 0f) -
-            (moveLeft.action.IsPressed() ? 1f : 0f);
+            (rightInput != null && rightInput.IsPressed() ? 1f : 0f) -
+            (leftInput != null && leftInput.IsPressed() ? 1f : 0f);
 
         float z =
-            (moveForward.action.IsPressed() ? 1f : 0f) -
-            (moveBackward.action.IsPressed() ? 1f : 0f);
+            (forwardInput != null && forwardInput.IsPressed() ? 1f : 0f) -
+            (backwardInput != null && backwardInput.IsPressed() ? 1f : 0f);
 
-        Vector3 input = Vector3.ClampMagnitude(
-            new Vector3(x, 0f, z), 1f
-        );
+        Vector3 input = new Vector3(x, 0f, z);
 
-        Quaternion cameraRotation = Quaternion.Euler(0f, yaw, 0f);
+        float inputMagnitude = input.sqrMagnitude;
 
-        Vector3 direction = cameraRotation * input;
+        if (inputMagnitude > 1f)
+            input *= 1f / Mathf.Sqrt(inputMagnitude);
+
+        Quaternion yawRotation = Quaternion.Euler(0f, yaw, 0f);
+
+        Vector3 direction = yawRotation * input;
 
         horizontalVelocity = direction * moveSpeed;
 
-        if (direction.sqrMagnitude > 0.01f)
+        if (inputMagnitude > MovementThreshold)
         {
             Quaternion targetRotation =
                 Quaternion.LookRotation(direction);
 
+            float rotationFactor =
+                1f - Mathf.Exp(-rotationSpeed * dt);
+
             transform.rotation = Quaternion.Slerp(
                 transform.rotation,
                 targetRotation,
-                rotationSpeed * Time.deltaTime
+                rotationFactor
             );
         }
 
@@ -180,35 +255,40 @@ public class PlayerController : MonoBehaviour
             if (verticalVelocity < 0f)
                 verticalVelocity = -2f;
 
-            if (jumpAction.action.WasPressedThisFrame())
+            if (jumpInput != null &&
+                jumpInput.WasPressedThisFrame())
             {
-                verticalVelocity =
-                    Mathf.Sqrt(jumpHeight * -2f * gravity);
+                verticalVelocity = Mathf.Sqrt(
+                    jumpHeight * -2f * gravity
+                );
             }
         }
 
-        verticalVelocity += gravity * Time.deltaTime;
+        verticalVelocity += gravity * dt;
 
-        Vector3 movement =
-            horizontalVelocity +
-            Vector3.up * verticalVelocity;
+        Vector3 movement = horizontalVelocity;
+        movement.y = verticalVelocity;
 
-        controller.Move(movement * Time.deltaTime);
+        controller.Move(movement * dt);
     }
 
-    private void HandleCamera()
-    {
-        float dt = Time.deltaTime;
+    #endregion
 
-        Vector3 target = transform.position +
-                         Vector3.up * cameraHeight;
+    #region Camera
+
+    private void HandleCamera(float dt)
+    {
+        Vector3 target = transform.position;
+        target.y += cameraHeight;
 
         float speed = horizontalVelocity.magnitude;
 
-        // Camera dynamically moves further back during movement.
+        float speedFactor = moveSpeed > 0f
+            ? Mathf.Clamp01(speed / moveSpeed)
+            : 0f;
+
         float distance = cameraDistance +
-                         Mathf.Clamp01(speed / moveSpeed) *
-                         dynamicDistance;
+                         speedFactor * dynamicDistance;
 
         Quaternion orbitRotation =
             Quaternion.Euler(pitch, yaw, 0f);
@@ -219,25 +299,19 @@ public class PlayerController : MonoBehaviour
         Vector3 desiredPosition =
             target + cameraDirection * distance;
 
-        // Prevent camera from clipping through obstacles.
-        Vector3 rayDirection =
-            (desiredPosition - target).normalized;
-
-        float rayDistance = Vector3.Distance(
-            target, desiredPosition
-        );
-
-        if (Physics.SphereCast(
-            target,
-            cameraCollisionRadius,
-            rayDirection,
-            out RaycastHit hit,
-            rayDistance,
-            cameraCollisionMask,
-            QueryTriggerInteraction.Ignore))
+        // Camera collision.
+        if (cameraCollisionRadius > 0f &&
+            Physics.SphereCast(
+                target,
+                cameraCollisionRadius,
+                cameraDirection,
+                out RaycastHit hit,
+                distance,
+                cameraCollisionMask,
+                QueryTriggerInteraction.Ignore))
         {
             desiredPosition = target +
-                rayDirection *
+                cameraDirection *
                 Mathf.Max(0.1f, hit.distance - 0.05f);
         }
 
@@ -245,66 +319,85 @@ public class PlayerController : MonoBehaviour
         bool moving = speed > 0.1f && controller.isGrounded;
 
         if (moving)
+        {
             bobTimer += dt * movementBobSpeed;
+        }
         else
-            bobTimer = Mathf.Lerp(bobTimer, 0f, dt * 5f);
+        {
+            bobTimer = Mathf.Lerp(
+                bobTimer,
+                0f,
+                1f - Mathf.Exp(-5f * dt)
+            );
+        }
 
-        float bob = moving
-            ? Mathf.Sin(bobTimer) * movementBobAmount
-            : 0f;
+        if (moving)
+        {
+            desiredPosition.y +=
+                Mathf.Sin(bobTimer) * movementBobAmount;
+        }
 
-        desiredPosition += Vector3.up * bob;
-
-        // Smooth position following.
-        if (currentCameraPosition == Vector3.zero)
+        // Camera position smoothing.
+        if (!cameraInitialized)
+        {
             currentCameraPosition = desiredPosition;
+            cameraInitialized = true;
+        }
 
-        currentCameraPosition = Vector3.SmoothDamp(
+        float followFactor =
+            1f - Mathf.Exp(-followSmoothness * dt);
+
+        currentCameraPosition = Vector3.Lerp(
             currentCameraPosition,
             desiredPosition,
-            ref cameraVelocity,
-            1f / Mathf.Max(0.01f, followSmoothness)
+            followFactor
         );
 
         playerCamera.transform.position =
             currentCameraPosition;
 
-        // Camera tilt based on sideways movement.
+        // Camera tilt.
         float sideways = Vector3.Dot(
             horizontalVelocity,
             transform.right
         );
 
-        float targetTilt = -sideways / Mathf.Max(0.01f, moveSpeed)
-                           * movementTilt;
+        float targetTilt =
+            -sideways / Mathf.Max(0.01f, moveSpeed) *
+            movementTilt;
+
+        float rotationFactor =
+            1f - Mathf.Exp(-rotationSmoothness * dt);
 
         currentTilt = Mathf.Lerp(
             currentTilt,
             targetTilt,
-            dt * rotationSmoothness
+            rotationFactor
         );
 
-        Quaternion targetCameraRotation =
+        Quaternion targetRotation =
             orbitRotation *
             Quaternion.Euler(0f, 0f, currentTilt);
 
         playerCamera.transform.rotation =
             Quaternion.Slerp(
                 playerCamera.transform.rotation,
-                targetCameraRotation,
-                dt * rotationSmoothness
+                targetRotation,
+                rotationFactor
             );
 
         // Dynamic FOV.
-        float targetFOV = baseFOV +
-            Mathf.Clamp01(speed / moveSpeed) * movementFOV;
+        float targetFOV =
+            baseFOV + speedFactor * movementFOV;
 
         currentFOV = Mathf.Lerp(
             currentFOV,
             targetFOV,
-            dt * fovSmoothness
+            1f - Mathf.Exp(-fovSmoothness * dt)
         );
 
         playerCamera.fieldOfView = currentFOV;
     }
+
+    #endregion
 }

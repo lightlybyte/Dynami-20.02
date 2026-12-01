@@ -1341,8 +1341,8 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::TerrainStreamingManager
   player: {fileID: 671172723}
-  loadDistance: 250
-  unloadDistance: 300
+  loadDistance: 150
+  unloadDistance: 200
   updateInterval: 0.5
 --- !u!1 &165456942
 GameObject:
@@ -4902,7 +4902,7 @@ GameObject:
   - component: {fileID: 671172725}
   - component: {fileID: 671172724}
   m_Layer: 3
-  m_Name: Capsule
+  m_Name: Player
   m_TagString: Untagged
   m_Icon: {fileID: 0}
   m_NavMeshLayer: 0
@@ -14803,6 +14803,7 @@ GameObject:
   - component: {fileID: 1752964266}
   - component: {fileID: 1752964265}
   - component: {fileID: 1752964264}
+  - component: {fileID: 1752964267}
   m_Layer: 0
   m_Name: Camera
   m_TagString: Untagged
@@ -14928,6 +14929,36 @@ Camera:
   m_OcclusionCulling: 1
   m_StereoConvergence: 10
   m_StereoSeparation: 0.022
+--- !u!114 &1752964267
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1752964262}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: d3f25631ccab28748b8657ae91b6c834, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::AdjustTerrainDetail
+  player: {fileID: 671172723}
+  lodLevels:
+  - distance: 0
+    detailDistance: 100
+    heightmapPixelError: 3
+  - distance: 500
+    detailDistance: 60
+    heightmapPixelError: 8
+  - distance: 1000
+    detailDistance: 25
+    heightmapPixelError: 15
+  - distance: 2000
+    detailDistance: 0
+    heightmapPixelError: 30
+  updateInterval: 0.2
+  terrainsPerFrame: 8
+  hysteresis: 30
+  movementThreshold: 5
 --- !u!1 &1765996280
 GameObject:
   m_ObjectHideFlags: 0
