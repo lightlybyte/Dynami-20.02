@@ -163,25 +163,50 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 95728fc5cb34c7b41b4601b2f3c0cc44, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::RotatedPlaneTerrain
-  cellsX: 128
-  cellsZ: 128
-  chunkSize: 16
-  cellSize: 2
-  heightScale: 20.9
-  noiseScale: 0.71
-  octaves: 4
-  persistence: 0.5
-  lacunarity: 1
-  seed: 108936
-  heightVariation: 1
-  terrainMaterials:
-  - {fileID: 2100000, guid: d6a8e713ec3498047b969dc6e9a16a28, type: 2}
-  - {fileID: 2100000, guid: b3965edaae7de0747aaf40b2076ad399, type: 2}
-  - {fileID: 2100000, guid: 6f463491333fbde4bb39a73a668f5880, type: 2}
-  steepSlopeAngle: 40
-  highElevation: 15
-  generateOnStart: 1
-  generateColliders: 1
+  target: {fileID: 671172723}
+  terrainCamera: {fileID: 1752964266}
+  chunkResolution: 32
+  chunkSize: 64
+  renderDistance: 5
+  unloadDistance: 7
+  maxChunkBuildsPerFrame: 2
+  generationTimeBudgetMs: 4
+  streamingRefreshInterval: 0.25
+  nearResolution: 32
+  midResolution: 16
+  farResolution: 8
+  midLODDistance: 2.5
+  farLODDistance: 4
+  lodRefreshInterval: 0.5
+  seed: 12345
+  heightScale: 15
+  continentScale: 0.0025
+  hillScale: 0.012
+  detailScale: 0.05
+  ridgeStrength: 0
+  valleyDepth: 0.5
+  baseHeight: 0
+  grassMaterial: {fileID: 2100000, guid: d6a8e713ec3498047b969dc6e9a16a28, type: 2}
+  dirtMaterial: {fileID: 2100000, guid: f37f70b8ed360034fad35508b632d6df, type: 2}
+  mudMaterial: {fileID: 2100000, guid: ba1c489ea4a64574688ba5e63fef0147, type: 2}
+  sandMaterial: {fileID: 2100000, guid: 79b256e14e5f4594eb7cdbd44fa72285, type: 2}
+  gravelMaterial: {fileID: 2100000, guid: 9e62ae669ace05d4cb663657f1b13489, type: 2}
+  rockMaterial: {fileID: 2100000, guid: b3965edaae7de0747aaf40b2076ad399, type: 2}
+  snowMaterial: {fileID: 2100000, guid: 6f463491333fbde4bb39a73a668f5880, type: 2}
+  slateMaterial: {fileID: 2100000, guid: 1ff215896a054294abefdb45c767f787, type: 2}
+  rockSlope: 0.7
+  slateSlope: 0.55
+  snowHeight: 70
+  sandHeight: 2
+  mudHeight: 6
+  materialNoiseScale: 0.08
+  alternateDiagonals: 1
+  generateColliders: 0
+  castShadows: 0
+  receiveShadows: 1
+  useManualFrustumCulling: 1
+  cullingRefreshInterval: 0.2
+  verticalCullingPadding: 60
 --- !u!1 &671172722
 GameObject:
   m_ObjectHideFlags: 0
