@@ -1,134 +1,247 @@
 
+using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 
-public class RotatedPlaneTerrain : MonoBehaviour
+public class InfinitePlaneTerrain : MonoBehaviour
 {
-    [Header("Terrain Size")]
-    [Min(1)] public int cellsX = 128;
-    [Min(1)] public int cellsZ = 128;
-    [Min(1)] public int chunkSize = 16;
-    [Min(0.1f)] public float cellSize = 2f;
+    [Header("References")]
+    public Transform player;
 
-    [Header("Height Generation")]
-    public float heightScale = 20f;
-    public float noiseScale = 0.035f;
-    [Range(1, 8)] public int octaves = 4;
-    [Range(0.1f, 1f)] public float persistence = 0.5f;
-    [Min(1f)] public float lacunarity = 2f;
+    [Header("Chunk Settings")]
+    [Min(8)] public int resolution = 32;
+    [Min(1f)] public float chunkSize = 64f;
+    [Min(1)] public int renderDistance = 4;
+
+    [Header("Terrain Height")]
     public int seed = 12345;
+    [Min(0.001f)] public float noiseScale = 0.015f;
+    [Min(0f)] public float heightScale = 35f;
+    [Range(1, 8)] public int octaves = 4;
+    [Range(0.01f, 1f)] public float persistence = 0.5f;
+    [Min(1f)] public float lacunarity = 2f;
 
-    [Header("Plane Appearance")]
-    [Tooltip("Higher values produce smoother terrain. Lower values produce more angular terrain.")]
-    [Range(0f, 1f)] public float heightVariation = 1f;
+    [Header("Terrain Shape")]
+    [Range(0f, 1f)] public float ridgeStrength = 0.25f;
+    [Range(0f, 1f)] public float detailStrength = 0.15f;
 
     [Header("Materials")]
-    [Tooltip("0 = Base, 1 = Steep slopes, 2 = High elevation")]
-    public Material[] terrainMaterials;
+    public Material grassMaterial;
+    public Material rockMaterial;
+    public Material snowMaterial;
 
     [Range(0f, 90f)]
-    public float steepSlopeAngle = 40f;
+    public float rockSlope = 38f;
 
-    public float highElevation = 15f;
+    public float snowHeight = 25f;
 
-    [Header("Options")]
-    public bool generateOnStart = true;
+    [Header("Performance")]
     public bool generateColliders = true;
+    [Min(1)] public int chunksPerFrame = 1;
 
-    private Transform generatedRoot;
+    private readonly Dictionary<Vector2Int, GameObject> chunks = new();
+    private Coroutine generationRoutine;
+
+    private Vector2Int currentPlayerChunk;
+    private bool initialized;
 
     private void Start()
     {
-        if (generateOnStart)
-            GenerateTerrain();
+        if (player == null)
+        {
+            Debug.LogError("InfinitePlaneTerrain: Assign a player Transform.");
+            enabled = false;
+            return;
+        }
+
+        UpdateChunkPosition(true);
     }
 
-    [ContextMenu("Generate Terrain")]
-    public void GenerateTerrain()
+    private void Update()
     {
-        ClearTerrain();
+        UpdateChunkPosition(false);
+    }
 
-        GameObject root = new GameObject("GeneratedTerrain");
-        root.transform.SetParent(transform, false);
-        generatedRoot = root.transform;
+    private void UpdateChunkPosition(bool force)
+    {
+        Vector2Int position = WorldToChunk(player.position);
 
-        for (int z = 0; z < cellsZ; z += chunkSize)
+        if (!force && position == currentPlayerChunk)
+            return;
+
+        currentPlayerChunk = position;
+        initialized = true;
+
+        if (generationRoutine != null)
+            StopCoroutine(generationRoutine);
+
+        generationRoutine = StartCoroutine(UpdateChunks());
+    }
+
+    private Vector2Int WorldToChunk(Vector3 position)
+    {
+        return new Vector2Int(
+            Mathf.FloorToInt(position.x / chunkSize),
+            Mathf.FloorToInt(position.z / chunkSize)
+        );
+    }
+
+    private IEnumerator UpdateChunks()
+    {
+        // Remove chunks outside the render radius.
+        List<Vector2Int> remove = new();
+
+        foreach (var entry in chunks)
         {
-            for (int x = 0; x < cellsX; x += chunkSize)
-            {
-                int width = Mathf.Min(chunkSize, cellsX - x);
-                int depth = Mathf.Min(chunkSize, cellsZ - z);
+            int dx = Mathf.Abs(entry.Key.x - currentPlayerChunk.x);
+            int dz = Mathf.Abs(entry.Key.y - currentPlayerChunk.y);
 
-                GenerateChunk(x, z, width, depth);
+            if (dx > renderDistance || dz > renderDistance)
+                remove.Add(entry.Key);
+        }
+
+        foreach (Vector2Int key in remove)
+        {
+            Destroy(chunks[key]);
+            chunks.Remove(key);
+        }
+
+        // Generate missing chunks, nearest first.
+        List<Vector2Int> required = new();
+
+        for (int z = -renderDistance; z <= renderDistance; z++)
+        {
+            for (int x = -renderDistance; x <= renderDistance; x++)
+            {
+                Vector2Int coord = currentPlayerChunk +
+                    new Vector2Int(x, z);
+
+                if (!chunks.ContainsKey(coord))
+                    required.Add(coord);
             }
         }
+
+        required.Sort((a, b) =>
+        {
+            int da = (a - currentPlayerChunk).sqrMagnitude;
+            int db = (b - currentPlayerChunk).sqrMagnitude;
+            return da.CompareTo(db);
+        });
+
+        int generated = 0;
+
+        foreach (Vector2Int coord in required)
+        {
+            if (!chunks.ContainsKey(coord))
+                GenerateChunk(coord);
+
+            generated++;
+
+            if (generated >= chunksPerFrame)
+            {
+                generated = 0;
+                yield return null;
+            }
+        }
+
+        generationRoutine = null;
     }
 
-    private void GenerateChunk(
-        int startX,
-        int startZ,
-        int width,
-        int depth)
+    private void GenerateChunk(Vector2Int coord)
     {
-        int materialCount =
-            terrainMaterials != null && terrainMaterials.Length > 0
-            ? terrainMaterials.Length
-            : 1;
+        int side = resolution + 1;
+        int vertexCount = side * side;
 
-        List<Vector3> vertices = new List<Vector3>();
-        List<Vector2> uvs = new List<Vector2>();
+        Vector3[] vertices = new Vector3[vertexCount];
+        Vector2[] uvs = new Vector2[vertexCount];
 
-        List<int>[] triangles = new List<int>[materialCount];
+        float spacing = chunkSize / resolution;
 
-        for (int i = 0; i < materialCount; i++)
-            triangles[i] = new List<int>();
+        float originX = coord.x * chunkSize;
+        float originZ = coord.y * chunkSize;
 
-        for (int z = 0; z < depth; z++)
+        // Generate shared grid vertices.
+        for (int z = 0; z < side; z++)
         {
-            for (int x = 0; x < width; x++)
+            for (int x = 0; x < side; x++)
             {
-                int worldX = startX + x;
-                int worldZ = startZ + z;
+                float worldX = originX + x * spacing;
+                float worldZ = originZ + z * spacing;
 
-                Vector3 p00 = GetPoint(worldX, worldZ, startX, startZ);
-                Vector3 p10 = GetPoint(worldX + 1, worldZ, startX, startZ);
-                Vector3 p01 = GetPoint(worldX, worldZ + 1, startX, startZ);
-                Vector3 p11 = GetPoint(worldX + 1, worldZ + 1, startX, startZ);
+                int index = z * side + x;
 
-                // Two individually tilted triangular planes per cell.
-                AddTriangle(p00, p01, p10, vertices, uvs, triangles);
-                AddTriangle(p10, p01, p11, vertices, uvs, triangles);
+                vertices[index] = new Vector3(
+                    x * spacing,
+                    GetHeight(worldX, worldZ),
+                    z * spacing
+                );
+
+                uvs[index] = new Vector2(
+                    worldX / 8f,
+                    worldZ / 8f
+                );
+            }
+        }
+
+        List<int>[] triangles =
+        {
+            new List<int>(),
+            new List<int>(),
+            new List<int>()
+        };
+
+        // Build rotated triangular planes.
+        for (int z = 0; z < resolution; z++)
+        {
+            for (int x = 0; x < resolution; x++)
+            {
+                int a = z * side + x;
+                int b = a + 1;
+                int c = a + side;
+                int d = c + 1;
+
+                // Alternate diagonals to avoid a uniform grid appearance.
+                if (((x + z + coord.x + coord.y) & 1) == 0)
+                {
+                    AddTriangle(a, c, b, vertices, triangles);
+                    AddTriangle(b, c, d, vertices, triangles);
+                }
+                else
+                {
+                    AddTriangle(a, c, d, vertices, triangles);
+                    AddTriangle(a, d, b, vertices, triangles);
+                }
             }
         }
 
         Mesh mesh = new Mesh();
-        mesh.name = $"TerrainChunk_{startX}_{startZ}";
+        mesh.name = $"Terrain_{coord.x}_{coord.y}";
 
-        if (vertices.Count > 65535)
+        if (vertexCount > 65535)
             mesh.indexFormat = IndexFormat.UInt32;
 
-        mesh.SetVertices(vertices);
-        mesh.SetUVs(0, uvs);
+        mesh.vertices = vertices;
+        mesh.uv = uvs;
 
-        mesh.subMeshCount = materialCount;
+        mesh.subMeshCount = 3;
 
-        for (int i = 0; i < materialCount; i++)
-            mesh.SetTriangles(triangles[i], i);
+        for (int i = 0; i < 3; i++)
+            mesh.SetTriangles(triangles[i], i, false);
 
-        // Unique vertices per triangle create flat-shaded facets.
         mesh.RecalculateNormals();
         mesh.RecalculateBounds();
 
         GameObject chunk = new GameObject(
-            $"Chunk_{startX}_{startZ}");
+            $"Chunk_{coord.x}_{coord.y}"
+        );
 
-        chunk.transform.SetParent(generatedRoot, false);
+        chunk.transform.SetParent(transform, false);
 
-        chunk.transform.localPosition = new Vector3(
-            startX * cellSize,
-            0f,
-            startZ * cellSize
+        chunk.transform.position = new Vector3(
+            originX,
+            transform.position.y,
+            originZ
         );
 
         MeshFilter filter = chunk.AddComponent<MeshFilter>();
@@ -136,164 +249,122 @@ public class RotatedPlaneTerrain : MonoBehaviour
 
         filter.sharedMesh = mesh;
 
-        Material[] assignedMaterials = new Material[materialCount];
-
-        for (int i = 0; i < materialCount; i++)
+        renderer.sharedMaterials = new Material[]
         {
-            assignedMaterials[i] =
-                terrainMaterials != null &&
-                i < terrainMaterials.Length
-                ? terrainMaterials[i]
-                : null;
-        }
-
-        renderer.sharedMaterials = assignedMaterials;
+            grassMaterial,
+            rockMaterial,
+            snowMaterial
+        };
 
         if (generateColliders)
         {
             MeshCollider collider = chunk.AddComponent<MeshCollider>();
             collider.sharedMesh = mesh;
         }
-    }
 
-    private Vector3 GetPoint(
-        int x,
-        int z,
-        int chunkStartX,
-        int chunkStartZ)
-    {
-        float worldX = x * cellSize;
-        float worldZ = z * cellSize;
-
-        float height = GetNoiseHeight(worldX, worldZ);
-
-        return new Vector3(
-            (x - chunkStartX) * cellSize,
-            height,
-            (z - chunkStartZ) * cellSize
-        );
-    }
-
-    private float GetNoiseHeight(float x, float z)
-    {
-        float amplitude = 1f;
-        float frequency = 1f;
-
-        float total = 0f;
-        float maxValue = 0f;
-
-        float offsetX = seed * 127.1f;
-        float offsetZ = seed * 311.7f;
-
-        for (int i = 0; i < octaves; i++)
-        {
-            float sampleX =
-                (x + offsetX) * noiseScale * frequency;
-
-            float sampleZ =
-                (z + offsetZ) * noiseScale * frequency;
-
-            float noise = Mathf.PerlinNoise(sampleX, sampleZ);
-
-            total += noise * amplitude;
-            maxValue += amplitude;
-
-            amplitude *= persistence;
-            frequency *= lacunarity;
-        }
-
-        float normalized = maxValue > 0f
-            ? total / maxValue
-            : 0f;
-
-        return normalized * heightScale * heightVariation;
+        chunks.Add(coord, chunk);
     }
 
     private void AddTriangle(
-        Vector3 a,
-        Vector3 b,
-        Vector3 c,
-        List<Vector3> vertices,
-        List<Vector2> uvs,
+        int a,
+        int b,
+        int c,
+        Vector3[] vertices,
         List<int>[] triangles)
     {
-        Vector3 normal = Vector3.Cross(b - a, c - a).normalized;
+        Vector3 normal = Vector3.Cross(
+            vertices[b] - vertices[a],
+            vertices[c] - vertices[a]
+        ).normalized;
 
-        // Ensure the surface faces upwards.
+        // Keep winding consistent.
         if (normal.y < 0f)
         {
-            Vector3 temp = b;
+            int temp = b;
             b = c;
             c = temp;
 
             normal = -normal;
         }
 
-        int materialIndex = GetMaterialIndex(
-            normal,
-            (a.y + b.y + c.y) / 3f,
-            triangles.Length
-        );
-
-        int index = vertices.Count;
-
-        vertices.Add(a);
-        vertices.Add(b);
-        vertices.Add(c);
-
-        // World-space UVs keep textures continuous across chunks.
-        uvs.Add(new Vector2(
-            (a.x + transform.position.x) / 5f,
-            (a.z + transform.position.z) / 5f
-        ));
-
-        uvs.Add(new Vector2(
-            (b.x + transform.position.x) / 5f,
-            (b.z + transform.position.z) / 5f
-        ));
-
-        uvs.Add(new Vector2(
-            (c.x + transform.position.x) / 5f,
-            (c.z + transform.position.z) / 5f
-        ));
-
-        triangles[materialIndex].Add(index);
-        triangles[materialIndex].Add(index + 1);
-        triangles[materialIndex].Add(index + 2);
-    }
-
-    private int GetMaterialIndex(
-        Vector3 normal,
-        float elevation,
-        int materialCount)
-    {
-        if (materialCount <= 1)
-            return 0;
-
         float slope = Vector3.Angle(normal, Vector3.up);
 
-        if (slope >= steepSlopeAngle && materialCount > 1)
-            return 1;
+        float elevation = (
+            vertices[a].y +
+            vertices[b].y +
+            vertices[c].y
+        ) / 3f;
 
-        if (elevation >= highElevation && materialCount > 2)
-            return 2;
+        int materialIndex = 0;
 
-        return 0;
+        if (slope >= rockSlope)
+            materialIndex = 1;
+
+        if (elevation >= snowHeight)
+            materialIndex = 2;
+
+        triangles[materialIndex].Add(a);
+        triangles[materialIndex].Add(b);
+        triangles[materialIndex].Add(c);
     }
 
-    [ContextMenu("Clear Terrain")]
-    public void ClearTerrain()
+    private float GetHeight(float x, float z)
     {
-        Transform oldRoot = transform.Find("GeneratedTerrain");
+        float amplitude = 1f;
+        float frequency = 1f;
 
-        if (oldRoot != null)
+        float total = 0f;
+        float maxAmplitude = 0f;
+
+        float offsetX = seed * 127.1f;
+        float offsetZ = seed * 311.7f;
+
+        for (int i = 0; i < octaves; i++)
         {
-            if (Application.isPlaying)
-                Destroy(oldRoot.gameObject);
-            else
-                DestroyImmediate(oldRoot.gameObject);
+            float sampleX = (x + offsetX) * noiseScale * frequency;
+            float sampleZ = (z + offsetZ) * noiseScale * frequency;
+
+            float noise = Mathf.PerlinNoise(sampleX, sampleZ);
+
+            // Optional ridged noise.
+            float ridge = 1f - Mathf.Abs(noise * 2f - 1f);
+
+            noise = Mathf.Lerp(noise, ridge, ridgeStrength);
+
+            total += noise * amplitude;
+            maxAmplitude += amplitude;
+
+            amplitude *= persistence;
+            frequency *= lacunarity;
         }
 
-        generatedRoot = null;
+        float baseHeight = total / maxAmplitude;
+
+        float detail = Mathf.PerlinNoise(
+            (x + offsetX) * noiseScale * 4f,
+            (z + offsetZ) * noiseScale * 4f
+        ) - 0.5f;
+
+        baseHeight += detail * detailStrength;
+
+        // Centre the terrain around approximately zero elevation.
+        return (baseHeight - 0.45f) * heightScale;
+    }
+
+    public void ClearAllChunks()
+    {
+        if (generationRoutine != null)
+            StopCoroutine(generationRoutine);
+
+        foreach (var entry in chunks)
+            Destroy(entry.Value);
+
+        chunks.Clear();
+    }
+
+    private void OnDisable()
+    {
+        if (generationRoutine != null)
+            StopCoroutine(generationRoutine);
     }
 }
