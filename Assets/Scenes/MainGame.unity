@@ -165,13 +165,13 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::RotatedPlaneTerrain
   target: {fileID: 671172723}
   terrainCamera: {fileID: 1752964266}
-  chunkResolution: 32
-  chunkSize: 64
-  renderDistance: 5
-  unloadDistance: 7
-  maxChunkBuildsPerFrame: 2
-  generationTimeBudgetMs: 4
-  streamingRefreshInterval: 0.25
+  chunkResolution: 16
+  chunkSize: 8
+  renderDistance: 56
+  unloadDistance: 64
+  maxConcurrentJobs: 4
+  maxAppliesPerFrame: 2
+  applyTimeBudgetMs: 3
   nearResolution: 32
   midResolution: 16
   farResolution: 8
@@ -179,12 +179,12 @@ MonoBehaviour:
   farLODDistance: 4
   lodRefreshInterval: 0.5
   seed: 12345
-  heightScale: 15
+  heightScale: 80
   continentScale: 0.0025
   hillScale: 0.012
   detailScale: 0.05
-  ridgeStrength: 0
-  valleyDepth: 0.5
+  ridgeStrength: 0.2
+  valleyDepth: 0.55
   baseHeight: 0
   grassMaterial: {fileID: 2100000, guid: d6a8e713ec3498047b969dc6e9a16a28, type: 2}
   dirtMaterial: {fileID: 2100000, guid: f37f70b8ed360034fad35508b632d6df, type: 2}
@@ -196,17 +196,19 @@ MonoBehaviour:
   slateMaterial: {fileID: 2100000, guid: 1ff215896a054294abefdb45c767f787, type: 2}
   rockSlope: 0.7
   slateSlope: 0.55
-  snowHeight: 70
-  sandHeight: 2
-  mudHeight: 6
+  snowHeight: 45
+  sandHeight: 1
+  mudHeight: 3
   materialNoiseScale: 0.08
   alternateDiagonals: 1
-  generateColliders: 0
+  generateColliders: 1
   castShadows: 0
   receiveShadows: 1
   useManualFrustumCulling: 1
   cullingRefreshInterval: 0.2
   verticalCullingPadding: 60
+  guardPlayerUntilSpawnReady: 1
+  clipRescueDepth: 3
 --- !u!1 &671172722
 GameObject:
   m_ObjectHideFlags: 0

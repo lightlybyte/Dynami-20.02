@@ -18,9 +18,7 @@ public class RotatedPlaneTerrain : MonoBehaviour
     [Min(1)] public int unloadDistance = 7;
 
     [Header("Async Generation")]
-    [Tooltip("Max chunk jobs running on background threads at once.")]
     [Min(1)] public int maxConcurrentJobs = 4;
-    [Tooltip("Max chunks applied (mesh created) per frame.")]
     [Min(1)] public int maxAppliesPerFrame = 2;
     [Min(0.1f)] public float applyTimeBudgetMs = 3f;
 
@@ -32,17 +30,17 @@ public class RotatedPlaneTerrain : MonoBehaviour
     [Min(1)] public float farLODDistance = 4f;
     [Min(0.1f)] public float lodRefreshInterval = 0.5f;
 
-    [Header("Terrain Shape (macros)")]
+    [Header("Terrain Shape")]
     public int seed = 12345;
-    [Min(0f)] public float heightScale = 15f;
-    [Min(0.0001f)] public float continentScale = 0.0025f;
-    [Min(0.0001f)] public float hillScale = 0.012f;
-    [Min(0.0001f)] public float detailScale = 0.05f;
-    [Range(0f, 1f)] public float ridgeStrength = 0.0f;
-    [Range(0f, 1f)] public float valleyDepth = 0.5f;
+    [Min(0f)] public float heightScale = 80f;
+    [Min(0.0001f)] public float continentScale = 0.0020f;
+    [Min(0.0001f)] public float hillScale = 0.0120f;
+    [Min(0.0001f)] public float detailScale = 0.0500f;
+    [Range(0f, 1f)] public float ridgeStrength = 0.20f;
+    [Range(0f, 1f)] public float valleyDepth = 0.55f;
     [Min(0f)] public float baseHeight = 0f;
 
-    [Header("Material Assignment (8 slots, in order)")]
+    [Header("Material Assignment (8 slots — index 0..7)")]
     public Material grassMaterial;   // 0
     public Material dirtMaterial;    // 1
     public Material mudMaterial;     // 2
@@ -52,18 +50,19 @@ public class RotatedPlaneTerrain : MonoBehaviour
     public Material snowMaterial;    // 6
     public Material slateMaterial;   // 7
 
-    [Header("Material Rules")]
-    [Range(0f, 1f)] public float rockSlope = 0.72f;
-    [Range(0f, 1f)] public float slateSlope = 0.55f;
-    [Min(0f)] public float snowHeight = 15f;
-    [Min(0f)] public float sandHeight = 1f;
-    [Min(0f)] public float mudHeight = 3f;
+    [Header("Material Rules (realistic)")]
+    [Range(0f, 1f)] public float rockSlope = 0.55f;   // slope below = rock
+    [Range(0f, 1f)] public float slateSlope = 0.40f;  // slope below = slate
+    [Min(0f)] public float snowHeight = 45f;
+    [Min(0f)] public float snowMaxSlopeInv = 0.70f;   // snow only if slope > 0.7 (i.e. below ~45°)
+    [Min(0f)] public float sandHeight = 1.5f;
+    [Min(0f)] public float mudHeight = 3.5f;
     [Min(0.0001f)] public float materialNoiseScale = 0.08f;
 
     [Header("Geometry")]
-    public bool alternateDiagonals = true;
-    [Tooltip("REQUIRED if the player walks on terrain. Colliders are async-safe but cost main-thread time.")]
     public bool generateColliders = true;
+    [Tooltip("Only chunks within this LOD get a collider (0 = near only). Reduces stutter massively.")]
+    [Range(0, 2)] public int colliderMaxLOD = 0;
     public bool castShadows = false;
     public bool receiveShadows = true;
 
@@ -73,10 +72,18 @@ public class RotatedPlaneTerrain : MonoBehaviour
     [Min(0f)] public float verticalCullingPadding = 60f;
 
     [Header("Spawn / Anti-Clip")]
-    [Tooltip("If true, the player is held above ground until the spawn chunk collider exists.")]
     public bool guardPlayerUntilSpawnReady = true;
-    [Tooltip("If the player falls more than this below terrain, snap them up.")]
     [Min(0f)] public float clipRescueDepth = 3f;
+
+    // ------------------------------------------------------------
+    // Constants
+    // ------------------------------------------------------------
+    private const int SUBMESH_COUNT = 3;
+    // Map 8 material slots → 3 submeshes
+    //   0 grass, 1 dirt, 2 mud, 3 sand, 4 gravel  → submesh 0 (ground)
+    //   5 rock, 7 slate                            → submesh 1 (stone)
+    //   6 snow                                     → submesh 2 (snow)
+    private static readonly int[] MatToSubmesh = { 0, 0, 0, 0, 0, 1, 2, 1 };
 
     // ------------------------------------------------------------
 
@@ -85,6 +92,7 @@ public class RotatedPlaneTerrain : MonoBehaviour
         public Vector2Int coordinate;
         public GameObject gameObject;
         public Mesh mesh;
+        public MeshFilter filter;
         public MeshRenderer renderer;
         public MeshCollider collider;
         public int lod;
@@ -92,6 +100,7 @@ public class RotatedPlaneTerrain : MonoBehaviour
         public bool colliderReady;
     }
 
+    // Reusable background-job result (pooled)
     private class HeightJobResult
     {
         public Vector2Int coordinate;
@@ -99,17 +108,33 @@ public class RotatedPlaneTerrain : MonoBehaviour
         public int resolution;
         public Vector3[] verts;
         public Vector3[] normals;
+        public Vector4[] tangents;
         public Vector2[] uvs;
-        public int[][] tris; // 8 submeshes
+        public Color32[] colors;        // per-vertex material index + moisture
+        public int[][] tris;            // 3 submeshes
+        // Mark as reusable
+        public void EnsureSize(int vertexCount)
+        {
+            if (verts == null || verts.Length != vertexCount)
+            {
+                verts = new Vector3[vertexCount];
+                normals = new Vector3[vertexCount];
+                tangents = new Vector4[vertexCount];
+                uvs = new Vector2[vertexCount];
+                colors = new Color32[vertexCount];
+            }
+        }
     }
 
     private readonly Dictionary<Vector2Int, Chunk> chunks = new();
     private readonly Queue<Vector2Int> buildQueue = new();
     private readonly HashSet<Vector2Int> queued = new();
-
-    // In-flight background jobs
     private readonly Dictionary<Vector2Int, Task<HeightJobResult>> inFlight = new();
     private readonly Queue<HeightJobResult> completed = new();
+
+    // Pools — the fix for RAM balloon
+    private readonly Stack<Chunk> freeChunks = new();
+    private readonly Stack<HeightJobResult> freeResults = new();
 
     private Plane[] cameraPlanes;
     private Vector2Int lastPlayerChunk;
@@ -118,44 +143,44 @@ public class RotatedPlaneTerrain : MonoBehaviour
 
     private Material[] materialSlots;
 
-    // Player safety
     private Rigidbody playerBody;
     private bool spawnReady;
-    private bool playerFrozen;
 
-    private volatile bool shuttingDown;
+    // ------------------------------------------------------------
 
     private void OnEnable()
     {
-        if (target == null) { Debug.LogError("RotatedPlaneTerrain: Assign a target Transform."); enabled = false; return; }
+        if (target == null) { Debug.LogError("RotatedPlaneTerrain: Assign a target."); enabled = false; return; }
         if (terrainCamera == null) terrainCamera = Camera.main;
-        if (terrainCamera == null) { Debug.LogError("RotatedPlaneTerrain: No camera assigned or tagged MainCamera."); enabled = false; return; }
+        if (terrainCamera == null) { Debug.LogError("RotatedPlaneTerrain: No camera."); enabled = false; return; }
 
-        materialSlots = new Material[]
+        // Build 3-material array (only 3 submeshes)
+        materialSlots = new Material[3]
         {
-            grassMaterial, dirtMaterial, mudMaterial, sandMaterial,
-            gravelMaterial, rockMaterial, snowMaterial, slateMaterial
+            grassMaterial, // submesh 0 ground
+            rockMaterial,  // submesh 1 stone
+            snowMaterial   // submesh 2 snow
         };
-        for (int i = 0; i < 8; i++)
-            if (materialSlots[i] == null) Debug.LogWarning($"RotatedPlaneTerrain: Material slot {i} is null.");
 
         playerBody = target.GetComponent<Rigidbody>();
         if (guardPlayerUntilSpawnReady) FreezePlayer(true);
 
         lastPlayerChunk = GetPlayerChunk();
         spawnReady = false;
-        shuttingDown = false;
         RefreshStreaming();
     }
 
     private void OnDisable()
     {
-        shuttingDown = true;
-        // Wait for tasks to finish (don't block long — they're short)
         foreach (var kv in inFlight)
             try { kv.Value.Wait(50); } catch { }
         inFlight.Clear();
         completed.Clear();
+        // free everything
+        foreach (var c in chunks.Values) DestroyChunkObject(c);
+        chunks.Clear();
+        freeChunks.Clear();
+        freeResults.Clear();
     }
 
     private void Update()
@@ -163,8 +188,6 @@ public class RotatedPlaneTerrain : MonoBehaviour
         if (target == null || terrainCamera == null) return;
 
         PumpCompletedJobs();
-
-        // Build queue (enqueue new coords up to maxConcurrentJobs)
         PumpBuildQueue();
 
         Vector2Int currentChunk = GetPlayerChunk();
@@ -194,7 +217,7 @@ public class RotatedPlaneTerrain : MonoBehaviour
     }
 
     // ------------------------------------------------------------
-    // STREAMING
+    // Streaming
     // ------------------------------------------------------------
 
     private Vector2Int GetPlayerChunk()
@@ -221,7 +244,7 @@ public class RotatedPlaneTerrain : MonoBehaviour
                 (removals ??= new List<Vector2Int>()).Add(pair.Key);
         }
         if (removals != null)
-            foreach (var c in removals) RemoveChunk(c);
+            foreach (var c in removals) UnloadChunk(c);
 
         buildQueue.Clear();
         queued.Clear();
@@ -243,7 +266,7 @@ public class RotatedPlaneTerrain : MonoBehaviour
     }
 
     // ------------------------------------------------------------
-    // BACKGROUND JOB PUMP
+    // Background job pump
     // ------------------------------------------------------------
 
     private void PumpBuildQueue()
@@ -265,54 +288,56 @@ public class RotatedPlaneTerrain : MonoBehaviour
             int lod = GetLOD(coordinate);
             int resolution = GetResolution(lod);
 
-            // Capture everything the background thread needs (no Unity APIs off-thread)
+            // Capture params
             int sSeed = seed;
             float sHeightScale = heightScale;
-            float sContinentScale = continentScale;
-            float sHillScale = hillScale;
-            float sDetailScale = detailScale;
+            float sCont = continentScale;
+            float sHill = hillScale;
+            float sDetail = detailScale;
             float sRidge = ridgeStrength;
             float sValley = valleyDepth;
             float sBase = baseHeight;
-            float sChunkSize = chunkSize;
             float sParentY = transform.position.y;
             Vector3 origin = GetChunkOrigin(coordinate);
-
             int sRes = resolution;
-            bool sAltDiag = alternateDiagonals;
-            int sChunkSizeInt = chunkSize;
-
-            // Material params for per-triangle classification
+            int sChunkSize = chunkSize;
             float sRockSlope = rockSlope;
             float sSlateSlope = slateSlope;
             float sSnowH = snowHeight;
+            float sSnowSlope = snowMaxSlopeInv;
             float sSandH = sandHeight;
             float sMudH = mudHeight;
             float sMatNoise = materialNoiseScale;
+            int sChunkSizeInt = chunkSize;
+
+            // Pop a reusable result buffer from the pool
+            HeightJobResult reusable = freeResults.Count > 0 ? freeResults.Pop() : new HeightJobResult();
+            int vCount = (resolution + 1) * (resolution + 1);
+            reusable.EnsureSize(vCount);
 
             Task<HeightJobResult> task = Task.Run(() =>
             {
-                return GenerateHeightJob(
+                GenerateHeightJob(
+                    reusable,
                     coordinate, lod, sRes, sChunkSize,
                     origin, sParentY,
-                    sSeed, sHeightScale, sContinentScale, sHillScale,
-                    sDetailScale, sRidge, sValley, sBase,
-                    sAltDiag,
-                    sRockSlope, sSlateSlope, sSnowH, sSandH, sMudH, sMatNoise);
+                    sSeed, sHeightScale, sCont, sHill, sDetail,
+                    sRidge, sValley, sBase,
+                    sRockSlope, sSlateSlope, sSnowH, sSnowSlope,
+                    sSandH, sMudH, sMatNoise);
+                return reusable;
             });
 
             inFlight[coordinate] = task;
         }
 
-        // Check for completed tasks (no blocking Wait)
         if (inFlight.Count == 0) return;
 
         List<Vector2Int> done = null;
         foreach (var kv in inFlight)
-        {
             if (kv.Value.IsCompleted)
                 (done ??= new List<Vector2Int>()).Add(kv.Key);
-        }
+
         if (done == null) return;
 
         foreach (var c in done)
@@ -339,77 +364,118 @@ public class RotatedPlaneTerrain : MonoBehaviour
                 break;
 
             HeightJobResult result = completed.Dequeue();
-
             if (chunks.ContainsKey(result.coordinate))
-                continue; // stale
-
+            {
+                freeResults.Push(result);   // return buffer to pool
+                continue;
+            }
             ApplyResult(result);
             applied++;
         }
     }
 
     // ------------------------------------------------------------
-    // APPLY (main thread only)
+    // Apply (main thread) — recycle GameObject & Mesh
     // ------------------------------------------------------------
 
     private void ApplyResult(HeightJobResult r)
     {
-        GameObject chunkObject = new GameObject($"Terrain_{r.coordinate.x}_{r.coordinate.y}");
-        chunkObject.transform.SetParent(transform, false);
-        chunkObject.transform.position = GetChunkOrigin(r.coordinate);
+        // Pop a recycled chunk GameObject or create a fresh one once
+        Chunk chunk = freeChunks.Count > 0 ? freeChunks.Pop() : CreateRecyclableChunk();
 
-        Mesh mesh = new Mesh
+        chunk.coordinate = r.coordinate;
+        chunk.lod = r.lod;
+        chunk.gameObject.name = $"Terrain_{r.coordinate.x}_{r.coordinate.y}";
+        chunk.gameObject.transform.position = GetChunkOrigin(r.coordinate);
+        chunk.gameObject.transform.SetParent(transform, false);
+        chunk.gameObject.SetActive(true);
+
+        // Reuse the Mesh — write into its existing buffers
+        Mesh mesh = chunk.mesh;
+        if (mesh.vertexCount != r.verts.Length)
         {
-            name = $"TerrainMesh_{r.coordinate.x}_{r.coordinate.y}",
-            indexFormat = r.verts.Length > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16
-        };
+            // Resolution changed (LOD) — rebuild internal buffers
+            mesh.Clear();
+        }
+        mesh.indexFormat = r.verts.Length > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16;
         mesh.SetVertices(r.verts);
         mesh.SetNormals(r.normals);
+        mesh.SetTangents(r.tangents);
         mesh.SetUVs(0, r.uvs);
-        mesh.subMeshCount = 8;
-        for (int i = 0; i < 8; i++)
+        mesh.SetColors(r.colors);
+        mesh.subMeshCount = SUBMESH_COUNT;
+        for (int i = 0; i < SUBMESH_COUNT; i++)
             mesh.SetTriangles(r.tris[i], i, false);
         mesh.RecalculateBounds();
 
-        MeshFilter mf = chunkObject.AddComponent<MeshFilter>();
-        mf.sharedMesh = mesh;
+        // Renderer
+        chunk.renderer.sharedMaterials = materialSlots;
+        chunk.renderer.enabled = true;
 
-        MeshRenderer mr = chunkObject.AddComponent<MeshRenderer>();
-        mr.sharedMaterials = materialSlots;
-        mr.shadowCastingMode = castShadows ? ShadowCastingMode.On : ShadowCastingMode.Off;
-        mr.receiveShadows = receiveShadows;
-
-        Chunk chunk = new Chunk
+        // Collider only for near LOD (fixes stutter)
+        if (generateColliders && r.lod <= colliderMaxLOD)
         {
-            coordinate = r.coordinate,
-            gameObject = chunkObject,
-            mesh = mesh,
-            renderer = mr,
-            lod = r.lod,
-            colliderReady = false
-        };
-
-        if (generateColliders)
-        {
-            MeshCollider mc = chunkObject.AddComponent<MeshCollider>();
-            mc.sharedMesh = mesh;
-            chunk.collider = mc;
+            if (chunk.collider == null)
+                chunk.collider = chunk.gameObject.AddComponent<MeshCollider>();
+            chunk.collider.sharedMesh = null;
+            chunk.collider.sharedMesh = mesh;
             chunk.colliderReady = true;
+        }
+        else
+        {
+            if (chunk.collider != null)
+            {
+                chunk.collider.sharedMesh = null;
+                Destroy(chunk.collider);
+                chunk.collider = null;
+            }
+            chunk.colliderReady = false;
         }
 
         chunk.worldBounds = mesh.bounds;
-        chunk.worldBounds.center += chunkObject.transform.position;
+        chunk.worldBounds.center += chunk.gameObject.transform.position;
         chunk.worldBounds.Expand(new Vector3(0f, verticalCullingPadding * 2f, 0f));
 
         chunks[r.coordinate] = chunk;
+
+        // Return result buffer to pool
+        freeResults.Push(r);
     }
 
-    private void RemoveChunk(Vector2Int coordinate)
+    private Chunk CreateRecyclableChunk()
+    {
+        GameObject go = new GameObject("Terrain_Recycled");
+        go.transform.SetParent(transform, false);
+        MeshFilter mf = go.AddComponent<MeshFilter>();
+        MeshRenderer mr = go.AddComponent<MeshRenderer>();
+        mr.shadowCastingMode = castShadows ? ShadowCastingMode.On : ShadowCastingMode.Off;
+        mr.receiveShadows = receiveShadows;
+        Mesh mesh = new Mesh { name = "TerrainMesh" };
+        mf.sharedMesh = mesh;
+
+        return new Chunk
+        {
+            gameObject = go,
+            mesh = mesh,
+            filter = mf,
+            renderer = mr
+        };
+    }
+
+    private void UnloadChunk(Vector2Int coordinate)
     {
         if (!chunks.TryGetValue(coordinate, out Chunk chunk)) return;
-        if (chunk.mesh != null) { Object.Destroy(chunk.mesh); chunk.mesh = null; }
-        if (chunk.gameObject != null) Object.Destroy(chunk.gameObject);
         chunks.Remove(coordinate);
+
+        // Return to pool — DON'T destroy
+        chunk.gameObject.SetActive(false);
+        freeChunks.Push(chunk);
+    }
+
+    private void DestroyChunkObject(Chunk c)
+    {
+        if (c.gameObject != null) Object.Destroy(c.gameObject);
+        if (c.mesh != null) Object.Destroy(c.mesh);
     }
 
     // ------------------------------------------------------------
@@ -434,45 +500,47 @@ public class RotatedPlaneTerrain : MonoBehaviour
 
     private void UpdateLODs()
     {
+        // Collect first — this fixes "Collection was modified"
+        List<Vector2Int> toRebuild = null;
+
         foreach (var pair in chunks)
         {
+            if (inFlight.ContainsKey(pair.Key)) continue;
             int newLOD = GetLOD(pair.Key);
             if (newLOD == pair.Value.lod) continue;
+            (toRebuild ??= new List<Vector2Int>()).Add(pair.Key);
+        }
 
-            // Kick off a background rebuild — don't destroy the old chunk yet.
-            // For simplicity we drop the old and let streaming re-fetch; if you
-            // want zero-pop LOD transitions, keep old chunk until result arrives.
-            Vector2Int c = pair.Key;
-            Chunk ch = pair.Value;
-            if (inFlight.ContainsKey(c)) continue;
+        if (toRebuild == null) return;
 
-            // Remove old chunk, enqueue rebuild
-            RemoveChunk(c);
+        foreach (var c in toRebuild)
+        {
+            UnloadChunk(c);             // returns chunk to pool
             if (queued.Add(c)) buildQueue.Enqueue(c);
         }
     }
 
     // ------------------------------------------------------------
-    // BACKGROUND HEIGHT JOB (no Unity APIs that require main thread
-    // EXCEPT Mathf.PerlinNoise which IS thread-safe in Unity 2018+;
-    // if you target older, swap to a custom noise function.)
+    // Background height job
     // ------------------------------------------------------------
 
-    private static HeightJobResult GenerateHeightJob(
+    private static void GenerateHeightJob(
+        HeightJobResult r,
         Vector2Int coordinate, int lod, int resolution, int chunkSize,
         Vector3 origin, float parentY,
         int seed, float heightScale,
         float continentScale, float hillScale, float detailScale,
         float ridgeStrength, float valleyDepth, float baseHeight,
-        bool altDiag,
-        float rockSlope, float slateSlope, float snowH, float sandH, float mudH,
-        float matNoiseScale)
+        float rockSlope, float slateSlope, float snowH, float snowSlope,
+        float sandH, float mudH, float matNoiseScale)
     {
         int resPlus1 = resolution + 1;
-        int vertexCount = resPlus1 * resPlus1;
-        Vector3[] verts = new Vector3[vertexCount];
-        Vector3[] normals = new Vector3[vertexCount];
-        Vector2[] uvs = new Vector2[vertexCount];
+        int vCount = resPlus1 * resPlus1;
+        r.EnsureSize(vCount);
+        r.coordinate = coordinate;
+        r.lod = lod;
+        r.resolution = resolution;
+
         float step = (float)chunkSize / resolution;
 
         // 1) Sample heights
@@ -484,33 +552,74 @@ public class RotatedPlaneTerrain : MonoBehaviour
                 float lx = x * step;
                 float worldX = origin.x + lx;
                 float worldZ = origin.z + lz;
-                float h = SampleHeightStatic(worldX, worldZ,
-                    seed, heightScale, continentScale, hillScale, detailScale,
-                    ridgeStrength, valleyDepth, baseHeight);
+                float h = SampleHeightStatic(worldX, worldZ, seed, heightScale,
+                    continentScale, hillScale, detailScale, ridgeStrength, valleyDepth, baseHeight);
                 int idx = z * resPlus1 + x;
-                verts[idx] = new Vector3(lx, h - parentY, lz);
-                uvs[idx] = new Vector2(lx, lz) / 8f;
-                normals[idx] = Vector3.up;
+                r.verts[idx] = new Vector3(lx, h - parentY, lz);
+                r.uvs[idx] = new Vector2(lx, lz) / 8f;
+                r.normals[idx] = Vector3.up;
+                r.tangents[idx] = new Vector4(1, 0, 0, 1);
             }
         }
 
-        // 2) Smooth normals via height gradient
+        // 2) Normals via height gradient
         for (int z = 0; z <= resolution; z++)
         {
             for (int x = 0; x <= resolution; x++)
             {
                 int idx = z * resPlus1 + x;
-                float hL = verts[z * resPlus1 + Mathf.Max(x - 1, 0)].y;
-                float hR = verts[z * resPlus1 + Mathf.Min(x + 1, resolution)].y;
-                float hD = verts[Mathf.Max(z - 1, 0) * resPlus1 + x].y;
-                float hU = verts[Mathf.Min(z + 1, resolution) * resPlus1 + x].y;
-                normals[idx] = new Vector3(hL - hR, 2f * step, hD - hU).normalized;
+                float hL = r.verts[z * resPlus1 + Mathf.Max(x - 1, 0)].y;
+                float hR = r.verts[z * resPlus1 + Mathf.Min(x + 1, resolution)].y;
+                float hD = r.verts[Mathf.Max(z - 1, 0) * resPlus1 + x].y;
+                float hU = r.verts[Mathf.Min(z + 1, resolution) * resPlus1 + x].y;
+                Vector3 n = new Vector3(hL - hR, 2f * step, hD - hU).normalized;
+                r.normals[idx] = n;
+                // Tangent along +U (approx +X for tangent-space)
+                Vector3 t = new Vector3(1, 0, 0);
+                Vector3 tangent = (t - n * Vector3.Dot(n, t)).normalized;
+                r.tangents[idx] = new Vector4(tangent.x, tangent.y, tangent.z, 1f);
             }
         }
 
-        // 3) Triangles per submesh
-        List<int>[] tris = new List<int>[8];
-        for (int i = 0; i < 8; i++) tris[i] = new List<int>(resolution * resolution * 6 / 8 + 16);
+        // 3) Material classify per vertex (baked into vertex color)
+        //    R = material index (0-7)
+        //    G = moisture noise (for shader)
+        //    B = 0 (reserved)
+        //    A = 255
+        // NOTE: material is per-vertex, but submesh assignment is per-triangle.
+        //       A vertex can touch triangles of two materials — that's the
+        //       nature of an indexed mesh. To keep material boundaries crisp
+        //       we duplicate vertices per material boundary. Simpler approach:
+        //       pick the dominant material per vertex and use vertex color to
+        //       blend in-shader. This keeps the mesh indexed and cheap.
+        for (int z = 0; z <= resolution; z++)
+        {
+            for (int x = 0; x <= resolution; x++)
+            {
+                int idx = z * resPlus1 + x;
+                float lx = x * step;
+                float lz = z * step;
+                float worldX = origin.x + lx;
+                float worldZ = origin.z + lz;
+                float worldY = r.verts[idx].y + parentY;
+                Vector3 n = r.normals[idx];
+                float moisture = Mathf.PerlinNoise((worldX + seed) * matNoiseScale,
+                                                   (worldZ - seed) * matNoiseScale);
+                byte mat = (byte)ChooseMaterialStatic(n, worldY, worldX, worldZ,
+                    rockSlope, slateSlope, snowH, snowSlope, sandH, mudH,
+                    matNoiseScale, seed);
+                r.colors[idx] = new Color32(mat, (byte)(moisture * 255f), 0, 255);
+            }
+        }
+
+        // 4) Triangles — 3 submeshes by vertex material
+        if (r.tris == null) r.tris = new int[SUBMESH_COUNT][];
+        for (int i = 0; i < SUBMESH_COUNT; i++) r.tris[i] = new int[resolution * resolution * 6 / 8 + 32 * 6];
+
+        // Build local growable lists (avoid alloc each frame: use arrays and a counter)
+        // For simplicity and safety, use lists and copy back.
+        List<int>[] lists = new List<int>[SUBMESH_COUNT];
+        for (int i = 0; i < SUBMESH_COUNT; i++) lists[i] = new List<int>(resolution * resolution * 6 / 3 + 32);
 
         for (int z = 0; z < resolution; z++)
         {
@@ -521,92 +630,96 @@ public class RotatedPlaneTerrain : MonoBehaviour
                 int i2 = i0 + resPlus1;
                 int i3 = i2 + 1;
 
-                Vector3 p0 = verts[i0], p1 = verts[i1], p2 = verts[i2], p3 = verts[i3];
+                Vector3 p0 = r.verts[i0], p1 = r.verts[i1], p2 = r.verts[i2], p3 = r.verts[i3];
 
-                bool flip = altDiag && ((x + z) & 1) == 1;
+                // Determine submesh from vertex color material
+                int sub0 = MatToSubmesh[r.colors[i0].r];
+                int sub1 = MatToSubmesh[r.colors[i1].r];
+                int sub2 = MatToSubmesh[r.colors[i2].r];
+                int sub3 = MatToSubmesh[r.colors[i3].r];
 
-                // (diagonals ignored visually unless you split normal per tri;
-                //  we keep them consistent — remove flip var warning)
-                AddTri(i0, i2, i1, p0, p2, p1, parentY, origin,
-                    rockSlope, slateSlope, snowH, sandH, mudH, matNoiseScale, seed, tris);
-                AddTri(i1, i2, i3, p1, p2, p3, parentY, origin,
-                    rockSlope, slateSlope, snowH, sandH, mudH, matNoiseScale, seed, tris);
+                // Triangle A (i0,i2,i1) → submesh = most common of the 3
+                int triASub = MostCommon(sub0, sub2, sub1);
+                lists[triASub].Add(i0); lists[triASub].Add(i2); lists[triASub].Add(i1);
+
+                // Triangle B (i1,i2,i3)
+                int triBSub = MostCommon(sub1, sub2, sub3);
+                lists[triBSub].Add(i1); lists[triBSub].Add(i2); lists[triBSub].Add(i3);
             }
         }
 
-        int[][] triArrays = new int[8][];
-        for (int i = 0; i < 8; i++) triArrays[i] = tris[i].ToArray();
-
-        return new HeightJobResult
+        for (int i = 0; i < SUBMESH_COUNT; i++)
         {
-            coordinate = coordinate,
-            lod = lod,
-            resolution = resolution,
-            verts = verts,
-            normals = normals,
-            uvs = uvs,
-            tris = triArrays
-        };
+            if (r.tris[i].Length != lists[i].Count)
+                r.tris[i] = new int[lists[i].Count];
+            lists[i].CopyTo(r.tris[i]);
+        }
     }
 
-    private static void AddTri(
-        int i0, int i1, int i2,
-        Vector3 p0, Vector3 p1, Vector3 p2,
-        float parentY, Vector3 origin,
-        float rockSlope, float slateSlope, float snowH, float sandH, float mudH,
-        float matNoiseScale, int seed,
-        List<int>[] tris)
+    private static int MostCommon(int a, int b, int c)
     {
-        Vector3 normal = Vector3.Cross(p1 - p0, p2 - p0).normalized;
-        if (normal.y < 0f) normal = -normal;
-
-        float avgY = (p0.y + p1.y + p2.y) / 3f + parentY;
-        float cx = (p0.x + p1.x + p2.x) / 3f + origin.x;
-        float cz = (p0.z + p1.z + p2.z) / 3f + origin.z;
-
-        int mat = ChooseMaterialStatic(normal, avgY, cx, cz,
-            rockSlope, slateSlope, snowH, sandH, mudH, matNoiseScale, seed);
-
-        tris[mat].Add(i0);
-        tris[mat].Add(i1);
-        tris[mat].Add(i2);
+        if (a == b || a == c) return a;
+        if (b == c) return b;
+        return a;
     }
 
     private static int ChooseMaterialStatic(
         Vector3 normal, float height, float worldX, float worldZ,
-        float rockSlope, float slateSlope, float snowH, float sandH, float mudH,
-        float matNoiseScale, int seed)
+        float rockSlope, float slateSlope, float snowH, float snowSlope,
+        float sandH, float mudH, float matNoiseScale, int seed)
     {
-        float slope = normal.y;
-        if (height >= snowH) return 6;
-        if (height >= snowH * 0.55f && slope < slateSlope) return 7;
-        if (slope < rockSlope) return 5;
-        if (height <= sandH) return 3;
+        float slope = normal.y;   // 1 = flat, 0 = vertical
 
-        if (height <= mudH)
+        // --------- SNOW ---------
+        // High elevation, must be relatively flat (snow doesn't cling to cliffs)
+        if (height >= snowH && slope >= snowSlope)
+            return 6;
+
+        // High but steep → slate (bare rock face)
+        if (height >= snowH * 0.75f && slope < slateSlope)
+            return 7;
+
+        // --------- STONE ---------
+        // Any steep slope → rock
+        if (slope < rockSlope)
+            return 5;
+
+        // High + moderate slope → slate
+        if (height >= snowH * 0.55f && slope < slateSlope + 0.15f)
+            return 7;
+
+        // --------- BEACH ---------
+        // Low elevation + flat → sand
+        if (height <= sandH && slope > 0.85f)
+            return 3;
+
+        // --------- WET ---------
+        // Low + moisture → mud
+        if (height <= mudH && slope > 0.8f)
         {
-            float wet = Mathf.PerlinNoise((worldX + seed) * matNoiseScale, (worldZ - seed) * matNoiseScale);
+            float wet = Mathf.PerlinNoise((worldX + seed) * matNoiseScale,
+                                          (worldZ - seed) * matNoiseScale);
             if (wet > 0.55f) return 2;
         }
 
+        // --------- SCATTERED ---------
         float n = Mathf.PerlinNoise((worldX + seed * 0.1f) * matNoiseScale,
                                     (worldZ + seed * 0.1f) * matNoiseScale);
-
         if (height > mudH * 1.5f)
         {
-            if (n > 0.7f) return 4;
-            if (n > 0.55f) return 1;
-            if (n < 0.2f) return 1;
+            if (n > 0.70f) return 4;  // gravel patches
+            if (n > 0.55f) return 1;  // dirt
         }
-        else
+        else if (n > 0.65f)
         {
-            if (n > 0.65f) return 1;
+            return 1; // dirt in lowlands
         }
-        return 0;
+
+        return 0; // grass
     }
 
     // ------------------------------------------------------------
-    // HEIGHT — static so it can run off-thread
+    // Height
     // ------------------------------------------------------------
 
     private static float SampleHeightStatic(
@@ -619,7 +732,7 @@ public class RotatedPlaneTerrain : MonoBehaviour
         float oz = seed * 311.7f;
 
         float cont = FbmStatic(worldX + ox, worldZ + oz, continentScale, 3, 0.5f, 2f);
-        cont = Mathf.Clamp(cont * 1.6f, -1f, 1f);
+        cont = Mathf.Clamp(cont * 1.8f, -1f, 1f);
 
         float erosion = Fbm01Static(worldX + ox * 1.7f, worldZ + oz * 2.3f, continentScale * 2.5f, 2, 0.5f, 2f);
         float hills = FbmStatic(worldX + ox * 0.3f, worldZ + oz * 0.7f, hillScale, 4, 0.5f, 2f);
@@ -627,62 +740,54 @@ public class RotatedPlaneTerrain : MonoBehaviour
         float ridge = 0f;
         if (ridgeStrength > 0f)
         {
-            float r = FbmStatic(worldX + ox, worldZ + oz, hillScale * 0.8f, 4, 0.5f, 2f);
-            ridge = (1f - Mathf.Abs(r)) * 2f - 1f;
+            float rr = FbmStatic(worldX + ox, worldZ + oz, hillScale * 0.8f, 4, 0.5f, 2f);
+            ridge = (1f - Mathf.Abs(rr)) * 2f - 1f;
         }
 
         float detail = FbmStatic(worldX + ox * 2f, worldZ + oz * 2f, detailScale, 2, 0.5f, 2f);
 
         float base01 = cont * 0.5f + 0.5f;
-        float erosionFactor = Mathf.Lerp(0.2f, 1f, erosion);
-        erosionFactor = Mathf.Lerp(1f, erosionFactor, valleyDepth);
-
-        float shape = base01 * base01 * (3f - 2f * base01);
-        shape *= erosionFactor;
-
-        float mountainH = shape * heightScale;
-        float hillH = hills * heightScale * 0.15f;
-        float ridgeH = ridge * ridgeStrength * heightScale * 0.5f;
-        float detailH = detail * heightScale * 0.03f;
+        float erosionFactor = Mathf.Lerp(1f, Mathf.Lerp(1f, 0.15f, erosion), valleyDepth);
+        float mountain01 = base01 * base01 * (3f - 2f * base01);
+        float mountainH = mountain01 * heightScale * erosionFactor;
+        float hillH = hills * heightScale * 0.25f;
+        float ridgeH = ridge * ridgeStrength * heightScale * 0.4f;
+        float detailH = detail * 2f;
 
         return baseHeight + mountainH + hillH + ridgeH + detailH;
     }
 
-    private static float FbmStatic(float x, float z, float scale, int octaves, float persistence, float lacunarity)
+    private static float FbmStatic(float x, float z, float scale, int oct, float pers, float lac)
     {
         float amp = 1f, freq = 1f, total = 0f, ampTotal = 0f;
-        for (int i = 0; i < octaves; i++)
+        for (int i = 0; i < oct; i++)
         {
             float n = Mathf.PerlinNoise(x * scale * freq, z * scale * freq);
             total += (n * 2f - 1f) * amp;
             ampTotal += amp;
-            amp *= persistence;
-            freq *= lacunarity;
+            amp *= pers; freq *= lac;
         }
         return ampTotal > 0f ? total / ampTotal : 0f;
     }
 
-    private static float Fbm01Static(float x, float z, float scale, int octaves, float persistence, float lacunarity)
+    private static float Fbm01Static(float x, float z, float scale, int oct, float pers, float lac)
     {
         float amp = 1f, freq = 1f, total = 0f, ampTotal = 0f;
-        for (int i = 0; i < octaves; i++)
+        for (int i = 0; i < oct; i++)
         {
             float n = Mathf.PerlinNoise(x * scale * freq, z * scale * freq);
-            total += n * amp;
-            ampTotal += amp;
-            amp *= persistence;
-            freq *= lacunarity;
+            total += n * amp; ampTotal += amp;
+            amp *= pers; freq *= lac;
         }
         return ampTotal > 0f ? total / ampTotal : 0f;
     }
 
-    // Public helper for external code (spawner, etc.)
     public float SampleHeight(float worldX, float worldZ) =>
         SampleHeightStatic(worldX, worldZ, seed, heightScale, continentScale,
             hillScale, detailScale, ridgeStrength, valleyDepth, baseHeight);
 
     // ------------------------------------------------------------
-    // PLAYER ANTI-CLIP
+    // Player anti-clip
     // ------------------------------------------------------------
 
     private void FreezePlayer(bool freeze)
@@ -691,7 +796,6 @@ public class RotatedPlaneTerrain : MonoBehaviour
         playerBody.isKinematic = freeze;
         playerBody.useGravity = !freeze;
         if (freeze) playerBody.linearVelocity = Vector3.zero;
-        playerFrozen = freeze;
     }
 
     private void CheckSpawnReady()
@@ -701,8 +805,6 @@ public class RotatedPlaneTerrain : MonoBehaviour
         {
             spawnReady = true;
             FreezePlayer(false);
-
-            // Snap player onto terrain once, then release.
             if (playerBody != null)
             {
                 Vector3 pos = target.position;
@@ -727,7 +829,7 @@ public class RotatedPlaneTerrain : MonoBehaviour
     }
 
     // ------------------------------------------------------------
-    // CULLING
+    // Culling
     // ------------------------------------------------------------
 
     private void UpdateCulling()
